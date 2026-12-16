@@ -1,0 +1,29 @@
+[package]
+name = "resonant-core"
+version = "0.1.0"
+edition = "2021"
+description = "Resonant protocol stack: rendezvous, hole punching, encryption, and reliable UDP transport for direct peer-to-peer music broadcast over an EasyTier-compatible public node"
+license = "MIT"
+
+[lib]
+name = "resonant_core"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+sha2 = "0.10"
+tokio = { version = "1.53", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "fs",
+    "time",
+    "sync",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

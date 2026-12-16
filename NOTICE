@@ -1,0 +1,19 @@
+# NOTICE
+
+## EasyTier (LGPL-3.0)
+
+The `resonant-core` crate reimplements, from scratch and without copying any
+source code, the **wire format** of EasyTier's legacy plaintext `HandShake`
+frame and its `PeerManagerHeader` / `PacketType` field values, in order to
+interoperate with public EasyTier nodes (rendezvous relay).
+
+- EasyTier project: https://github.com/EasyTier/EasyTier
+- EasyTier license: GNU Lesser General Public License v3.0 (LGPL-3.0)
+
+This is a clean-room, interoperability-only reimplementation. `resonant-core`
+does **not** link against, embed, or contain derived work of EasyTier's code,
+and therefore is distributed under the MIT License. EasyTier's name is used
+solely to describe protocol compatibility and is a trademark of its respective
+owners.
+
+No EasyTier source code is included in this repository.
