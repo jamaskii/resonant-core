@@ -71,19 +71,30 @@ pub struct EtClient {
 struct Inner {
     key: [u8; 32],
     session: [u8; 16],
-    /// Direct UDP address of the server (established during hole punching).
+    /// Direct UDP address of the server (established during hole punching,
+    /// or supplied directly in direct-connect mode).
     server_udp: SocketAddr,
     udp: UdpSocket,
-    /// Kept alive so the relay connection is not dropped.
-    _relay: Relay,
+    /// Kept alive so the relay connection is not dropped. `None` in
+    /// direct-connect mode, where no relay is used at all.
+    _relay: Option<Relay>,
     next_req_id: AtomicU32,
 }
 
-/// Connect to a server, rendezvous through the public node, and hole-punch to
-/// a direct UDP path.
+/// Connect to a server. Two modes:
 ///
-/// * `peer` — public EasyTier node (`tcp://host:port` or `host:port`).
-/// * `stuns` — STUN servers used to discover our UDP candidates.
+/// * **Direct** (`direct_addr: Some(addr)`): skip the public node, STUN and
+///   hole punching entirely, and talk straight to the server over UDP. Use this
+///   when the server has a reachable address (public IPv4, or public IPv6 such
+///   as `[2409:...]:port`), which is the only sane path through CGNAT /
+///   cross-carrier NAT where UDP hole punching cannot work.
+/// * **Rendezvous** (`direct_addr: None`): connect through the public node and
+///   hole-punch to a direct UDP path, as before.
+///
+/// * `peer` — public EasyTier node (`tcp://host:port` or `host:port`); only used
+///   in rendezvous mode.
+/// * `stuns` — STUN servers used to discover our UDP candidates; only used in
+///   rendezvous mode.
 /// * `punch_timeout` — how long to keep trying to punch before giving up.
 pub async fn connect(
     network: &str,
@@ -91,9 +102,9 @@ pub async fn connect(
     peer: &str,
     stuns: &[String],
     punch_timeout: Duration,
+    direct_addr: Option<SocketAddr>,
 ) -> Result<EtClient> {
     let key = derive_key(network, secret, b"master");
-    let digest = easy::network_digest(network, secret);
     let server_id = easy::derive_peer_id("recv", network, secret);
     let client_id = {
         let mut id = easy::random_nonzero_u32();
@@ -103,18 +114,73 @@ pub async fn connect(
         id
     };
 
+    let mut session = [0u8; 16];
+    session.copy_from_slice(&random_bytes(16));
+
+    // Bind a dual-stack UDP socket so we can reach both IPv4 and IPv6 servers.
+    // (Use an explicit SocketAddr, not the "[::]" string, which ToSocketAddrs
+    // would treat as a DNS hostname.)
+    let udp = UdpSocket::bind(std::net::SocketAddr::new(
+        std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        0,
+    ))
+    .await
+    .context("cannot bind UDP socket")?;
+
+    // ---------------------------------------------------------------
+    // Direct mode: no relay, no STUN, no rendezvous. We already know the
+    // server's address, so just punch it; the server registers our source
+    // address as the direct path and acks back.
+    // ---------------------------------------------------------------
+    if let Some(addr) = direct_addr {
+        let punch = encode_punch(&key, false, &session, client_id);
+        let deadline = Instant::now() + punch_timeout;
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut ubuf = vec![0u8; 65535];
+
+        loop {
+            if Instant::now() >= deadline {
+                bail!("server at {addr} did not acknowledge direct punch within {punch_timeout:?}");
+            }
+            let _ = udp.send_to(&punch, addr).await;
+            let ev = tokio::select! {
+                r = udp.recv_from(&mut ubuf) => r.ok().map(|(n, s)| (ubuf[..n].to_vec(), s)),
+                _ = tick.tick() => None,
+            };
+            if let Some((wire, src)) = ev {
+                if wire.len() >= 4 && &wire[..4] == PUNCH_MAGIC {
+                    if let Some(p) = decode_punch(&key, &wire) {
+                        if p.session == session && p.ack {
+                            let server_udp = src;
+                            return Ok(EtClient {
+                                inner: Arc::new(Inner {
+                                    key,
+                                    session,
+                                    server_udp,
+                                    udp,
+                                    _relay: None,
+                                    next_req_id: AtomicU32::new(1),
+                                }),
+                                req_lock: Mutex::new(()),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Rendezvous mode: join the public node, exchange candidates, punch.
+    // ---------------------------------------------------------------
+    let digest = easy::network_digest(network, secret);
     let mut relay = easy::connect(peer, client_id, network, &digest, Duration::from_secs(10))
         .await
         .context("failed to join public node relay")?;
 
-    let udp = UdpSocket::bind(("0.0.0.0", 0))
-        .await
-        .context("cannot bind UDP socket")?;
     let outcome = stun::discover_candidates(&udp, stuns).await;
     let candidates = outcome.candidates.clone();
-
-    let mut session = [0u8; 16];
-    session.copy_from_slice(&random_bytes(16));
 
     // Rendezvous: send an answer-style signal (kind 2) carrying our candidates.
     let ans = Signal {
@@ -183,7 +249,7 @@ pub async fn connect(
             session,
             server_udp,
             udp,
-            _relay: relay,
+            _relay: Some(relay),
             next_req_id: AtomicU32::new(1),
         }),
         req_lock: Mutex::new(()),
